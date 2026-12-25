@@ -200,6 +200,7 @@ input[type=range]{flex:1;accent-color:var(--accent);height:28px}
    <button class="ico" id="play" aria-label="Play"><svg class="i" viewBox="0 0 24 24" id="playI"><path d="M7 4l13 8-13 8z"/></svg></button>
    <span id="time">0:00.0 / 0:00.0</span>
    <button class="chip" id="spd" title="Speed">1x</button>
+   <button class="chip on" id="genB" title="Gemini se Roman Urdu captions banao">Captions banao</button>
    <button class="chip" id="brB" title="Video ke hisaab se khud B-roll: text cards, number, bada lafz, emoji"><svg class="i" viewBox="0 0 24 24" style="width:15px;height:15px;vertical-align:-3px;margin-right:4px"><path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2z"/></svg>Auto B-roll</button>
    <span id="bIns" class="hide"><b id="bName" style="color:var(--ink)">B-roll</b> Size <input type="range" id="bSc" min="0.4" max="2" step="0.01" aria-label="Size"> Ghumao <input type="range" id="bRot" min="-0.6" max="0.6" step="0.01" aria-label="Ghumao"> Awaz <input type="range" id="bVol" min="0" max="1" step="0.01" aria-label="B-roll ki awaz"><span id="bVolT">0%</span><button class="chip" id="bCol">Rang</button><button class="chip hide" id="bStk">Sticker badlein</button></span>
    <button class="chip" id="zoomB" title="Poori video mein halka zoom in / zoom out"><svg class="i" viewBox="0 0 24 24" style="width:15px;height:15px;vertical-align:-3px;margin-right:4px"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>Auto Zoom</button>
@@ -2482,6 +2483,29 @@ function wav(pcm){
 }
 const b64=blob=>new Promise(r=>{const fr=new FileReader();fr.onload=()=>r(fr.result.split(',')[1]);fr.readAsDataURL(blob)});
 
+/* ---------- sound track without decoding (for iPhone) ---------- */
+async function audioTrackBlob(file){
+ const buf=await file.arrayBuffer();const {f,tracks}=await demux(buf);const at=tracks.a?.t,as=tracks.a?.s||[];
+ if(!at||!as.length)throw new Error('no audio track');
+ if(!/^mp4a/.test(at.codec))throw new Error('audio not aac');
+ const asc=aacDesc(f,at.id,buf);if(!asc||asc.length<2)throw new Error('no aac config');
+ const ot=asc[0]>>3,fi=((asc[0]&7)<<1)|(asc[1]>>7),ch=(asc[1]>>3)&15;if(fi>12)throw new Error('odd sample rate');
+ const prof=Math.max(0,Math.min(3,(ot===5||ot===29?2:ot)-1));
+ const out=[];for(const sm of as){const d=new Uint8Array(sm.data),len=d.length+7,h=new Uint8Array(7);
+  h[0]=0xFF;h[1]=0xF1;h[2]=(prof<<6)|(fi<<2)|((ch>>2)&1);h[3]=((ch&3)<<6)|((len>>11)&3);h[4]=(len>>3)&0xFF;h[5]=((len&7)<<5)|0x1F;h[6]=0xFC;out.push(h,d)}
+ return {blob:new Blob(out,{type:'audio/aac'}),mime:'audio/aac'};
+}
+async function gemUpload(blob,mime){
+ const base='https://generativelanguage.googleapis.com';
+ const r=await fetch(base+'/upload/v1beta/files',{method:'POST',headers:{'x-goog-api-key':S.key,'X-Goog-Upload-Protocol':'resumable','X-Goog-Upload-Command':'start','X-Goog-Upload-Header-Content-Length':String(blob.size),'X-Goog-Upload-Header-Content-Type':mime,'Content-Type':'application/json'},body:JSON.stringify({file:{display_name:'romancaption'}})});
+ const url=r.headers.get('x-goog-upload-url');if(!r.ok||!url)throw new Error('Gemini upload shuru nahi hua ('+r.status+')');
+ const u=await fetch(url,{method:'POST',headers:{'X-Goog-Upload-Command':'upload, finalize','X-Goog-Upload-Offset':'0'},body:blob});
+ const j=await u.json().catch(()=>({}));let file=j.file;if(!u.ok||!file)throw new Error('Gemini upload nahi hua ('+u.status+')');
+ for(let k=0;k<90&&file.state==='PROCESSING';k++){await new Promise(r=>setTimeout(r,2000));const g=await fetch(base+'/v1beta/'+file.name,{headers:{'x-goog-api-key':S.key}});file=await g.json()}
+ if(file.state==='FAILED')throw new Error('Gemini video parh nahi saka');
+ return file.uri;
+}
+
 /* ---------- Gemini ---------- */
 const PROMPT=`You are an expert caption writer for Pakistani Instagram Reels and TikTok.
 Transcribe the speech in this audio exactly as spoken. The speaker talks in Urdu, often mixed with English and sometimes Punjabi or Hindi words.
@@ -2500,6 +2524,7 @@ async function gemCall(model,parts,schema,useThink){
  const body={contents:[{role:'user',parts}],
   generationConfig:{temperature:.2,responseMimeType:'application/json',responseSchema:schema}};
  if(useThink)body.generationConfig.thinkingConfig={thinkingBudget:0};
+ if(parts.some(q=>/^video\//.test((q.inline_data||q.file_data||{}).mime_type||'')))body.generationConfig.mediaResolution='MEDIA_RESOLUTION_LOW';
  const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,{method:'POST',headers:{'content-type':'application/json','x-goog-api-key':S.key},body:JSON.stringify(body)});
  const j=await r.json().catch(()=>({}));
  if(!r.ok){const m=j?.error?.message||('HTTP '+r.status);const e=new Error(m);e.status=r.status;throw e}
@@ -2535,18 +2560,29 @@ async function generate(){
  try{
   if(location.hash==='#selftest'){await new Promise(r=>setTimeout(r,600));S.caps=selfCaps();}
   else{
-   const pcm=await loadAudio().catch(()=>{throw new Error('Is video mein awaz nahi mili')});
-   drawWave();
-   $('#busyT').textContent='Gemini captions likh raha hai';
-   const pts=splitPoints(pcm);const jobs=[];
-   for(let i=0;i<pts.length-1;i++){const off=pts[i]/16000;jobs.push(b64(wav(pcm.subarray(pts[i],pts[i+1]))).then(gemini).then(a=>a.map(x=>({...x,start:+x.start+off,end:+x.end+off}))))}
-   const parts=await Promise.all(jobs);
-   S.caps=clean(parts.flat());
+   let pcm=null;try{pcm=await loadAudio()}catch(e){console.warn('decodeAudioData failed, sending audio track directly',e)}
+   if(pcm){
+    drawWave();
+    $('#busyT').textContent='Gemini captions likh raha hai';
+    const pts=splitPoints(pcm);const jobs=[];
+    for(let i=0;i<pts.length-1;i++){const off=pts[i]/16000;jobs.push(b64(wav(pcm.subarray(pts[i],pts[i+1]))).then(gemini).then(a=>a.map(x=>({...x,start:+x.start+off,end:+x.end+off}))))}
+    const parts=await Promise.all(jobs);
+    S.caps=clean(parts.flat());
+   }else{
+    // iPhone Safari often cannot decode a video's sound itself: send the sound track (or the video) to Gemini as it is
+    let media=await audioTrackBlob(S.file).catch(e=>{console.warn(e);return null});
+    if(!media)media={blob:S.file,mime:S.file.type||(/\.mov$/i.test(S.file.name)?'video/quicktime':'video/mp4')};
+    $('#busyT').textContent='Gemini captions likh raha hai';
+    let part;
+    if(media.blob.size<14e6)part={inline_data:{mime_type:media.mime,data:await b64(media.blob)}};
+    else{$('#busyT').textContent='Video Gemini par ja rahi hai';const uri=await gemUpload(media.blob,media.mime);$('#busyT').textContent='Gemini captions likh raha hai';part={file_data:{mime_type:media.mime,file_uri:uri}}}
+    S.caps=clean(await gemRun([part,{text:promptNow()}],SCHEMA));
+   }
   }
   if(!S.caps.length)toast('Koi baat samajh nahi aayi. "+" se khud caption daal sakte hain.',6000);
   else toast(S.caps.length+' captions tayyar');
   S.sel=-1;saveProj();renderAll();vid.currentTime=0;
- }catch(e){console.error(e);toast(e.message||'Kuch masla hua',7000)}
+ }catch(e){console.error(e);toast((e.message||'Kuch masla hua')+' . Dobara try ke liye "Captions banao" dabayein.',8000)}
  finally{clearInterval(tick);busy.classList.add('hide');S.busy=false}
 }
 const SPELL={nhi:'nahi',nai:'nahi',nahin:'nahi',nahee:'nahi',hy:'hai',hae:'hai',bht:'bohat',bhot:'bohat',bohot:'bohat',bahut:'bohat',boht:'bohat',mn:'mein',mai:'main',ap:'aap',apko:'aap ko',mjhe:'mujhe',mujhay:'mujhe',muje:'mujhe',tm:'tum',kr:'kar',rha:'raha',rhi:'rahi',rhe:'rahe',kyu:'kyun',kiun:'kyun',kese:'kaise',kaisay:'kaise',lkn:'lekin',lakin:'lekin',bi:'bhi',sirf:'sirf',zaruri:'zaroori',zarori:'zaroori',zror:'zaroor',zarur:'zaroor',acha:'acha',achha:'acha',thik:'theek',theak:'theek',chaiye:'chahiye',chahye:'chahiye',mtlb:'matlab',zindgi:'zindagi',zindegi:'zindagi',pesa:'paisa',paisay:'paise',wqt:'waqt',abi:'abhi',phr:'phir',fir:'phir'};
@@ -2696,6 +2732,7 @@ vid.addEventListener('play',()=>$('#playI').innerHTML='<path d="M7 4h3v16H7zM14 
 vid.addEventListener('pause',()=>$('#playI').innerHTML='<path d="M7 4l13 8-13 8z"/>');
 $('#zoomB').onclick=()=>setZoom(!S.zoom);
 $('#brB').onclick=autoBroll;
+$('#genB').onclick=()=>{if(S.caps.length)pushUndo();generate()};if(PHONE)$('#genB').classList.add('hide');
 $('#bVol').oninput=e=>{const b=S.broll[S.bsel];if(!b)return;b.vol=+e.target.value;$('#bVolT').textContent=Math.round(b.vol*100)+'%';saveProj()};
 $('#bVol').onchange=()=>{const b=S.broll[S.bsel];if(!b||b.vol<.001)return;const ac=getAC();playSfx(ac,ac.destination,{k:b.type==='sticker'?'p':'w',v:b.vol})};
 $('#spd').onclick=()=>{vid.playbackRate=vid.playbackRate===1?.5:1;$('#spd').textContent=vid.playbackRate+'x';$('#spd').classList.toggle('on',vid.playbackRate!==1)};
