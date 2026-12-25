@@ -2533,24 +2533,33 @@ async function gemCall(model,parts,schema,useThink){
  return JSON.parse(txt);
 }
 const gemini=blob64=>gemRun([{inline_data:{mime_type:'audio/wav',data:blob64}},{text:promptNow()}],SCHEMA);
+// Saves the free daily limit: one request normally; a retry only for a passing error; another free model only when the limit is used up.
+const FREE_MODELS=['gemini-2.5-flash','gemini-2.5-flash-lite','gemini-flash-latest','gemini-flash-lite-latest'];
+let quotaHit={};
 async function gemRun(parts,schema){
- const first=S.model;const plan=[[first,/2\.5-flash/.test(first)],[first,false]];
- if(first!=='gemini-flash-latest')plan.push(['gemini-flash-latest',false]);
+ const order=[S.model,...FREE_MODELS.filter(m=>m!==S.model)].filter(m=>!quotaHit[m]);
  let last;
- for(const [m,th] of plan){
-  try{return await gemCall(m,parts,schema,th)}
-  catch(e){last=e;
-   if(e.status===400&&/api key/i.test(e.message))throw new Error('Gemini key ghalat lag rahi hai. Settings mein dobara daalein.');
-   if(e.status===429)throw new Error('Gemini ki free limit abhi poori ho gayi. Thori dair baad dobara try karein.');
-   if(e.status===503||e.status===500)await new Promise(r=>setTimeout(r,1500));
+ for(const m of order){
+  let think=/2\.5-flash/.test(m),tries=0;
+  while(tries<3){tries++;
+   try{const r=await gemCall(m,parts,schema,think);if(m!==S.model)toast(`${S.model} ki aaj ki limit poori, is dafa ${m} se banaya`,6000);return r}
+   catch(e){last=e;
+    if(e.status===400&&/api key/i.test(e.message))throw new Error('Gemini key ghalat lag rahi hai. Settings mein dobara daalein.');
+    if(e.status===400&&think&&/think/i.test(e.message)){think=false;continue}
+    if(e.status===503||e.status===500){await new Promise(r=>setTimeout(r,1200*tries));continue}
+    break}
   }
+  if(last&&last.status===429){quotaHit[m]=1;continue}
+  if(last&&(last.status===404||last.status===400&&/model/i.test(last.message)))continue;
+  break;
  }
+ if(last&&last.status===429)throw new Error('Gemini ki aaj ki free limit sab models par poori ho gayi. Kal dobara try karein, ya captions khud likh lein.');
  throw last;
 }
 function splitPoints(pcm){
- const sec=pcm.length/16000,pts=[0];if(sec<=55)return[0,pcm.length];
- const env=S.env,step=Math.max(30,Math.min(60,sec/Math.ceil(sec/45)));let at=step;
- while(at<sec-12){let best=at,bv=1e9;for(let t=at-4;t<=at+4;t+=.01){let v=0;for(let k=-15;k<=15;k++)v+=env[Math.floor(t*100)+k]??1;if(v<bv){bv=v;best=t}}pts.push(Math.floor(best*16000));at=best+step}
+ const sec=pcm.length/16000,pts=[0];if(sec<=480)return[0,pcm.length];
+ const env=S.env,step=Math.max(240,Math.min(360,sec/Math.ceil(sec/300)));let at=step;
+ while(at<sec-60){let best=at,bv=1e9;for(let t=at-8;t<=at+8;t+=.01){let v=0;for(let k=-15;k<=15;k++)v+=env[Math.floor(t*100)+k]??1;if(v<bv){bv=v;best=t}}pts.push(Math.floor(best*16000));at=best+step}
  pts.push(pcm.length);return pts;
 }
 async function generate(){
